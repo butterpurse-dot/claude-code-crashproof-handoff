@@ -27,6 +27,12 @@ put() { # src dst — back up a different existing file, then copy
   cp "$1" "$2"
 }
 put "$SRC/skills/session-wrap/SKILL.md" "$SKILL"
+# The procedure (WRAP.md), notes, example config and helper script live next to SKILL.md.
+SKILLDIR="$(dirname "$SKILL")"
+for f in WRAP.md AGENTS.md config.example.json bin/session_wrap.py bin/shim.py; do put "$SRC/skills/session-wrap/$f" "$SKILLDIR/$f"; done
+# Claude Code calls the helper as ~/.local/bin/session_wrap.py (a shim into ~/.claude/skills/session-wrap/bin);
+# other agents run python3 "$SKILLDIR/bin/session_wrap.py" directly.
+if [ "$TARGET" = claude ]; then put "$SRC/skills/session-wrap/bin/shim.py" "$HOME/.local/bin/session_wrap.py"; chmod +x "$HOME/.local/bin/session_wrap.py"; fi
 put "$SRC/hooks/session-resume.sh" "$HOOK"
 chmod +x "$HOOK"
 
