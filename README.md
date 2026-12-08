@@ -26,7 +26,7 @@ The Claude Code extension for VS Code uses the same install as Claude Code.
 
 Where an agent has no session-start hook, the resume step is an instruction the model has to follow, which is weaker than a hook.
 
-If Claude Code is on the machine, every agent shares its memory dir, so a handoff written in one agent is picked up in another.
+Each tool keeps its own handoffs when it passes `--tool <name>` to the helper (the skill tells it to): Claude Code in its memory dir, any other tool in `~/.session-wrap/<tool>/memory`, so two tools' saved histories are never combined. Without `--tool`, every agent shares Claude Code's memory dir when `~/.claude` exists.
 
 ## What is different
 
@@ -73,6 +73,24 @@ These are in `SKILL.md` because each one cost a session:
 
 Use one method per agent, or the resume step runs twice.
 
+### Any OS, one skill for Claude Code, Copilot and Codex (recommended)
+
+Needs Python 3.9+; no Bash, so it also runs on Windows. From a clone or the release ZIP:
+
+```
+python3 install.py                   # Windows: py -3 install.py
+python3 install.py --startup-check   # optional: startup check hook for Claude Code and Copilot CLI
+python3 install.py --uninstall       # remove (moved to a backup folder; handoffs untouched)
+```
+
+It installs the skill once in `~/.agents/skills/session-wrap` (read by Copilot CLI, Codex and other `.agents/skills` tools) and links `~/.claude/skills/session-wrap` to it for Claude Code (a copy where links are not allowed), then prints how many times each tool lists it. Re-running it upgrades: every replaced file is backed up first to `~/.session-wrap/backup/<time>/`, an old copy in `~/.copilot/skills` (which Copilot CLI would list a second time) is moved there too, and your other startup hooks are kept. `--dry-run` shows what would change. The release ZIP adds `QUICKSTART.txt` (setup, use, removal) and `REVISION` (the source commit); build it with `python3 tools/build_zip.py`.
+
+Modes:
+- **on-demand** (default): "wrap up" saves the handoff, checks it (`verify`), and prints a prompt for your next chat. It starts and archives nothing, changes no permissions and writes to no external service. In the new chat the agent checks it is top-level (not a subagent or child of the old chat), reads the handoff, then archives the old chat if the tool can, or tells you to close it.
+- **auto**: set `"mode": "auto"` in `~/.config/session-wrap/config.json` for the automatic successor and archive described in `WRAP.md`. A config written before modes existed keeps working as before.
+
+Crash recovery: `session_wrap.py --tool <tool> recover --project <name> --export <file>` reads only the export you pick (Claude Code `.jsonl` transcript or VS Code "Chat: Export Chat..." `.json`; other formats are refused), removes private details by pattern, and saves a new draft marked UNVERIFIED. It never replaces the current handoff.
+
 ### Claude Code
 
 ```
@@ -113,7 +131,7 @@ It never edits a settings or instructions file for you. `codex` and `generic` pu
 
 - **End of session:** say "wrap up", "save context" or "prepare handoff", or call the skill by name (`/session-wrap`; Claude plugin: `/crashproof-handoff:session-wrap`).
 - **During the session:** the skill tells the agent when to write a heartbeat. Say "checkpoint" to force one.
-- **Next session:** nothing. The hook, or the `AGENTS.md` instruction, prints the pointers.
+- **Next session:** nothing. The hook, or the `AGENTS.md` instruction, prints the pointers. In on-demand mode, paste the prompt the wrap printed into a new top-level chat.
 
 To make heartbeats start from the first message, add one line to your `CLAUDE.md`, `GEMINI.md` or `AGENTS.md`:
 
@@ -125,37 +143,44 @@ After each completed sub-task and before any risky step, write a heartbeat as de
 
 The skill is meant to be edited. Three places:
 
-1. **§2 routes.** (Hand install only: a plugin update overwrites its copy of the skill, so install by hand if you plan to edit it.) Replace the three placeholder routes with one per project you own: where its state lives, how to connect, and its gotchas. `examples/state-store.sql` has working tables for the Postgres route.
+1. **§2 routes.** (Hand install only: a plugin update overwrites its copy of the skill, so install by hand if you plan to edit it.) Add a route per project you own that keeps state in a database (automatic mode only): where it lives, how to connect, and its gotchas. `examples/state-store.sql` has working tables for the Postgres route.
 2. **Rules files.** Copy `examples/session-wrap.conf` into the memory dir and list the projects whose rules must always load.
 3. **Resume prompt.** Put your own standing instructions in the last line of the template.
 
 ## How it is laid out
 
-- Memory dir: `~/.claude/projects/<your-home-as-a-slug>/memory/` when `~/.claude` exists, otherwise `~/.session-wrap/memory/`. Print it with `echo "${SESSION_WRAP_MEM:-$([ -d ~/.claude ] && echo ~/.claude/projects/$(printf %s "$HOME" | tr / -)/memory || echo ~/.session-wrap/memory)}"`; override with `SESSION_WRAP_MEM`.
+- Memory dir: `~/.claude/projects/<your-home-as-a-slug>/memory/` for Claude Code, `~/.session-wrap/<tool>/memory/` for another tool, `~/.session-wrap/memory/` with no tool and no `~/.claude`. Print it with `python3 <skill>/bin/session_wrap.py --tool <tool> check --dir`; override with `SESSION_WRAP_MEM` or `memory_dir` in the config.
 - `MEMORY.md` there is the index. `project_<proj>_handoff_<YYYYMMDD>.md` are the handoffs. `<proj>_rules.md` and `<proj>_now.md` are the always-loaded files.
 - One memory dir for all projects is deliberate: the pointers reach you whichever directory you start in.
-- The hook needs bash, git, grep and sed. No jq, no Python, no network.
+- The startup check is `session_wrap.py check` (Python standard library; git only to match a worktree). `hooks/session-resume.sh` is a thin Bash wrapper around it for the plugin and older installs. No network.
 
 ## Limits
 
 - **Heartbeats and the gate depend on the model following the skill.** The hook is plain code with tests; the skill is instructions.
-- **Redaction is an instruction, not a scanner.** Check a handoff before you paste it anywhere public.
-- **Tested:** the hook (`bash tests/test.sh`, 37 checks), the installer for all six targets, the example tables with the skill's `INSERT`s on PostgreSQL 16, and each agent as listed under "Works with".
+- **Redaction is an instruction for handoffs and a pattern scanner for crash recovery.** Patterns miss things; check a handoff or draft before you paste it anywhere public.
+- **Tested:** `python3 -m pytest skills/session-wrap/tests tests/test_portable.py` (clean install, upgrade, single listing per tool, save and resume, crash recovery, ZIP; fake data, a temp home, no Bash on the PATH), the hook wrapper (`bash tests/test.sh`), the installer for all six targets, the example tables with the skill's `INSERT`s on PostgreSQL 16, and each agent as listed under "Works with".
 - **Written for Claude Code first.** A few lines in the skill describe Claude behaviour (`MEMORY.md` auto-loading and its 200-line limit). They are harmless elsewhere.
 - **Weaker models follow the heartbeat and the gate less reliably.** Not measured.
+- **Windows:** `install.py` and the helper use no Bash and no fixed user paths, but have not been run on a real Windows machine. VS Code's own Copilot agent reads `~/.copilot/skills`; whether it also reads `~/.agents/skills` is not confirmed. VS Code's older Local agent harness reads `~/.claude/skills` and `~/.agents/skills` as well and shows a same-name skill from each folder, so it will likely list session-wrap twice (not run live).
 - **Mileage:** the pointer chain, hook, rules files and state-store routing have months of use. The heartbeat, crash detection, reconciliation gate, redaction rule, tagging checks, plugin packaging and the non-Claude installs are new.
 
 ## Files
 
 ```
-skills/session-wrap/SKILL.md     the skill
-hooks/session-resume.sh          the SessionStart hook
+skills/session-wrap/SKILL.md     the skill (every tool)
+skills/session-wrap/WRAP.md      the full procedure
+skills/session-wrap/bin/         session_wrap.py: paths, retag, verify, check, recover, successor, ...
+install.py                       install, upgrade, uninstall on any OS (recommended)
+QUICKSTART.txt                   setup, use and removal, shipped in the ZIP
+tools/build_zip.py               builds the release ZIP from the committed tree
+tests/test_portable.py           install/upgrade/listing/save/resume/recovery/ZIP tests
+hooks/session-resume.sh          SessionStart hook (thin wrapper around session_wrap.py check)
 hooks/hooks.json                 registers the hook for the Claude plugin and the Gemini extension
 .claude-plugin/                  Claude Code plugin and marketplace manifests
 gemini-extension.json            Gemini CLI extension manifest
 examples/session-wrap.conf       force-load config for rules files
 examples/state-store.sql         example Postgres state store
-install.sh                       copies skill and hook for claude, codex, opencode, kilo, dsh or generic
+install.sh                       older Bash installer for claude, codex, opencode, kilo, dsh or generic
 tests/test.sh                    hook tests
 demo.sh                          prints what the hook shows after a clean wrap and after a killed session
 ```

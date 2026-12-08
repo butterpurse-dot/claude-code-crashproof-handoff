@@ -4,9 +4,9 @@ Model-neutral end-of-session closeout: handoff memory, index tag, project state 
 successor session in a user-chosen permission mode.
 
 - Procedure for any agent: `WRAP.md`.
-- Claude Code entry point: `SKILL.md` (a thin wrapper over WRAP.md).
-- Deterministic helper: `python3 bin/session_wrap.py {paths,config,retag,successor,audit,pointers,autowrap-check,salvage}` (Python 3.9+, stdlib only). Agents call it as ~/.local/bin/session_wrap.py <cmd> (shim bin/shim.py, installed by claude-parity-sync; the rule-18 guard allows that form).
-- User config: `~/.config/session-wrap/config.json` (successor `enabled`, `permission_mode`, `harness`, `max_gen`,
+- Entry point for every tool (Claude Code, Copilot, Codex, ...): `SKILL.md` (a short form of WRAP.md).
+- Deterministic helper: `python3 bin/session_wrap.py [--tool <tool>] {paths,config,retag,verify,check,recover,salvage,successor,audit,pointers,autowrap-check}` (Python 3.9+, stdlib only; Windows: `python` or `py -3`). Linux/macOS installs also get the shim ~/.local/bin/session_wrap.py.
+- User config: `~/.config/session-wrap/config.json` (`mode` on-demand (default) or auto; successor `enabled`, `permission_mode`, `harness`, `max_gen`,
   per-project overrides). Example: `config.example.json`.
 - Tests: `python3 -m unittest discover -s tests -v`.
 

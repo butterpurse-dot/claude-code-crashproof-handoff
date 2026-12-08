@@ -4,7 +4,8 @@
 Standard library only, Python 3.9 compatible.  Invoked as:
     python3 bin/session_wrap.py <cmd> ...
 
-Commands: paths, config, retag, successor, audit, pointers, autowrap-check, salvage.
+Commands: paths, config, retag, successor, audit, pointers, autowrap-check, salvage, check, verify, recover.
+Global option --tool <name> (or SESSION_WRAP_TOOL): claude, copilot, codex, ... picks that tool's own memory dir.
 """
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -21,6 +23,8 @@ import time
 
 PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 HARNESSES = ("claude-rc", "command", "none")
+MODES = ("on-demand", "auto")
+TOOL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 TAG_RE = re.compile(r"^[A-Z0-9][A-Z0-9 ./_#-]*$")
 PLACEHOLDER_RE = re.compile(r"\{(prompt|mode|project|title|gen)\}")
 
@@ -113,6 +117,8 @@ def _validate_config(cfg):
         raise BadConfig("top-level value is not an object")
     if "memory_dir" in cfg and not isinstance(cfg["memory_dir"], str):
         raise BadConfig("memory_dir is not a string")
+    if "mode" in cfg and cfg["mode"] not in MODES:
+        raise BadConfig("mode is not one of %s" % ", ".join(MODES))
     if "successor" in cfg:
         _validate_successor(cfg["successor"], "successor")
     if "auto_wrap" in cfg:
@@ -131,7 +137,7 @@ def _validate_config(cfg):
 
 
 def _home(env):
-    return env.get("HOME") or os.path.expanduser("~")
+    return env.get("HOME") or env.get("USERPROFILE") or os.path.expanduser("~")
 
 
 def config_path(env):
@@ -174,19 +180,33 @@ def _effective(cfg, project, key, defaults):
     return eff
 
 
+def effective_mode(cfg):
+    """on-demand (save a handoff, print the next chat's prompt; start/archive nothing) unless the config says auto.
+    A config written before modes existed that sets successor/auto_wrap/projects keeps its automatic behaviour."""
+    if "mode" in cfg:
+        return cfg["mode"]
+    return "auto" if any(k in cfg for k in ("successor", "auto_wrap", "projects")) else "on-demand"
+
+
 def effective_successor(cfg, project):
     return _effective(cfg, project, "successor", DEFAULT_SUCCESSOR)
 
 
 def resolve_memory_dir(cfg, env):
-    configured = cfg.get("memory_dir")
+    """SESSION_WRAP_MEM, else config memory_dir, else the tool's own dir: Claude Code's home-project memory for
+    --tool claude (or no tool on a machine with ~/.claude), ~/.session-wrap/<tool>/memory for any other tool, so two
+    tools' saved histories are never combined unless the user points them at one dir."""
+    configured = env.get("SESSION_WRAP_MEM") or cfg.get("memory_dir")
     if configured:
         return os.path.abspath(os.path.expanduser(configured))
     home = _home(env)
-    slug = re.sub(r"[^A-Za-z0-9]", "-", home)
-    return os.path.join(
-        os.path.abspath(home), ".claude", "projects", slug, "memory"
-    )
+    tool = env.get("SESSION_WRAP_TOOL", "")
+    if tool == "claude" or (not tool and os.path.isdir(os.path.join(home, ".claude"))):
+        slug = re.sub(r"[^A-Za-z0-9]", "-", home)
+        return os.path.join(os.path.abspath(home), ".claude", "projects", slug, "memory")
+    if tool:
+        return os.path.join(os.path.abspath(home), ".session-wrap", tool, "memory")
+    return os.path.join(os.path.abspath(home), ".session-wrap", "memory")
 
 
 # --------------------------------------------------------------------------- #
@@ -267,6 +287,7 @@ def cmd_config(opts, cfg, env, path, found):
         "config_path": path,
         "config_found": found,
         "memory_dir": resolve_memory_dir(cfg, env),
+        "mode": effective_mode(cfg),
         "successor": effective_successor(cfg, project),
     }
     print(json.dumps(result, sort_keys=True))
@@ -288,8 +309,19 @@ def atomic_write(path, content):
         raise
 
 
+def _is_abs(path):
+    return os.path.isabs(path) or bool(re.match(r"^[A-Za-z]:[\\/]", path)) or path.startswith("\\\\")
+
+
+def _link(target):
+    return "<%s>" % target if re.search(r"[\s()]", target) else target
+
+
 def retag_memory(mem_dir, project, name, hook, label=None):
-    if "/" in name or "\n" in name:
+    """name: a file name in mem_dir (Claude's file link) or a full path (Copilot's), written into the index as given."""
+    if "\n" in name or "\r" in name or "<" in name or ">" in name or not name.strip():
+        raise CliError("session-wrap: bad file name")
+    if not _is_abs(name) and ("/" in name or "\\" in name):
         raise CliError("session-wrap: bad file name")
     label = (label if label is not None else project).strip().upper()
     if not TAG_RE.match(label):
@@ -300,7 +332,7 @@ def retag_memory(mem_dir, project, name, hook, label=None):
         raise CliError("session-wrap: hook must not say superseded")
     tag = "\u2605READ FIRST FOR %s (current)\u2605" % label
     hook = hook.strip()
-    new_line = "- [%s](%s) \u2014 %s" % (name, name, tag)
+    new_line = "- [%s](%s) \u2014 %s" % (re.split(r"[\\/]", name)[-1], _link(name), tag)
     if hook:
         new_line += " " + hook
     new_line += "\n"
@@ -358,6 +390,10 @@ def cmd_successor(opts, cfg, env):
     project = opts["project"]
     succ = effective_successor(cfg, project)
 
+    if effective_mode(cfg) == "on-demand":
+        print('SUCCESSOR OFF: on-demand mode (the user starts the next chat with the resume prompt; '
+              'set "mode": "auto" in the config for automatic successors)')
+        return 0
     if not succ["enabled"]:
         print("SUCCESSOR OFF: disabled by config")
         return 0
@@ -604,7 +640,7 @@ def _autowrap_check(args, env, stdin):
     transcript = str(data.get("transcript_path") or "")
     if not transcript:
         return 0
-    if "/subagents/" in transcript:
+    if "/subagents/" in transcript.replace("\\", "/"):
         return 0
     if not os.path.isfile(transcript):
         return 0
@@ -615,6 +651,8 @@ def _autowrap_check(args, env, stdin):
     if os.path.exists(marker):
         return 0
     _path, cfg, _found = load_config(env)
+    if effective_mode(cfg) != "auto":
+        return 0
     project = opts.get("project")
     if project is None:
         top = _effective(cfg, "", "auto_wrap", DEFAULT_AUTO_WRAP)
@@ -698,11 +736,11 @@ def _scan_transcript(path):
                 if obj.get("isCompactSummary"):
                     info["summary"] = "\n".join(_msg_texts(obj))
                 elif kind == "assistant":
-                    answers.extend(t[:ASSISTANT_CUT] for t in _msg_texts(obj) if t.strip())
+                    answers.extend(t for t in _msg_texts(obj) if t.strip())
                 elif kind == "user" and not _has_tool_result(obj):
                     text = "\n".join(_msg_texts(obj))
                     if text.strip():
-                        prompts.append(text[:PROMPT_CUT])
+                        prompts.append(text)
     except OSError as exc:
         raise CliError("session-wrap: cannot read transcript: %s" % exc)
     return info, list(prompts), list(answers)
@@ -736,80 +774,371 @@ def _numbered(items):
     return ["%d. %s" % (n, " ".join(t.split())) for n, t in enumerate(items, 1)]
 
 
-def _salvage_text(project, stamp, info, transcript, repos, prompts, answers):
+# --------------------------------------------------------------------------- #
+# crash recovery: one selected export -> a new, redacted, unverified draft
+# --------------------------------------------------------------------------- #
+MAX_EXPORT = 64 * 1024 * 1024
+UNSUPPORTED = 3
+REDACTIONS = (
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S), "<private key removed>"),
+    (re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@"), r"\1<credentials removed>@"),
+    (re.compile(r"\b(?:sk|rk|pk)-[A-Za-z0-9_-]{16,}"), "<key removed>"),
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"), "<token removed>"),
+    (re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"), "<token removed>"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "<key removed>"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{35}"), "<key removed>"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), "<token removed>"),
+    (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{12,}"), r"\1 <token removed>"),
+    (re.compile(r"(?i)\b(password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret)"
+                r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|\S+)"), r"\1\2<removed>"),
+    (re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), "<email removed>"),
+    (re.compile(r"(?i)\b[A-Z]:[\\/]+Users[\\/]+[^\\/\s\"'`]+"), "~"),
+    (re.compile(r"/(?:home|Users)/[^/\s\"'`]+"), "~"),
+    (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "<ip removed>"),
+)
+
+
+def redact(text, env):
+    """Remove private details by pattern: keys, tokens, passwords, emails, home paths, IPs, this user and host name."""
+    for pattern, repl in REDACTIONS:
+        text = pattern.sub(repl, text)
+    home = _home(env)
+    if home and len(home) > 3:
+        text = text.replace(home, "~")
+    for word, repl in ((os.path.basename(home.rstrip("\\/")) if home else "", "<user>"),
+                       (env.get("USER") or env.get("USERNAME") or "", "<user>"),
+                       (socket.gethostname().split(".")[0], "<host>")):
+        if len(word) >= 3:
+            text = re.sub(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(word), repl, text)
+    return text
+
+
+class Unsupported(Exception):
+    pass
+
+
+def _vscode_scan(data):
+    """VS Code 'Chat: Export Chat...' JSON (IExportableChatData in microsoft/vscode chatModel.ts):
+    requests[].message is a string or {text}; requests[].response parts are {value} or {kind: markdownContent, content}."""
+    info = {"session_id": data.get("sessionId") if isinstance(data.get("sessionId"), str) else None,
+            "cwd": None, "summary": None}
+    prompts = collections.deque(maxlen=PROMPT_KEEP)
+    answers = collections.deque(maxlen=ASSISTANT_KEEP)
+    for req in data["requests"]:
+        if not isinstance(req, dict):
+            continue
+        msg = req.get("message")
+        text = msg if isinstance(msg, str) else (msg.get("text") if isinstance(msg, dict) else None)
+        if isinstance(text, str) and text.strip():
+            prompts.append(text)
+        out = []
+        for part in req.get("response") or []:
+            if not isinstance(part, dict):
+                continue
+            if part.get("kind") == "markdownContent" and isinstance(part.get("content"), dict):
+                value = part["content"].get("value")
+            elif "kind" not in part:
+                value = part.get("value")
+            else:
+                value = None
+            if isinstance(value, str):
+                out.append(value)
+        joined = "".join(out).strip()
+        if joined:
+            answers.append(joined)
+    return info, list(prompts), list(answers)
+
+
+def read_export(path):
+    """(format, info, prompts, answers) from ONE chat export; Unsupported(reason) for anything else."""
+    try:
+        size = os.path.getsize(path)
+        if size > MAX_EXPORT:
+            raise Unsupported("file is larger than %d MiB" % (MAX_EXPORT // (1024 * 1024)))
+        with open(path, "rb") as handle:
+            raw = handle.read()
+    except OSError as exc:
+        raise CliError("session-wrap: cannot read export: %s" % exc)
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise Unsupported("not UTF-8 text")
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    if isinstance(data, dict) and isinstance(data.get("requests"), list) and isinstance(data.get("responderUsername"), str):
+        return ("vscode-chat-json",) + _vscode_scan(data)
+    for line in text.splitlines():
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and obj.get("type") in ("user", "assistant") and isinstance(obj.get("message"), dict):
+            return ("claude-code-jsonl",) + _scan_transcript(path)
+    raise Unsupported("not a Claude Code transcript (.jsonl) or a VS Code chat export (.json)")
+
+
+def _draft_text(project, stamp, fmt, source, info, prompts, answers, repos):
     lines = [
-        "# %s handoff (SALVAGED %s from session %s, model-free)" % (project, stamp, info["session_id"] or "unknown"),
+        "# %s RECOVERED DRAFT (UNVERIFIED, %s)" % (project, stamp),
         "",
-        "## State (verified)",
+        "Recovered by script from one selected chat export (%s, file %s, session %s)." % (
+            fmt, source, info["session_id"] or "unknown"),
+        "Private details were removed by pattern; check again before sharing.",
+        "This draft does NOT replace the current handoff. Review every line against the live state,",
+        "then copy what is true into the handoff yourself and retag it.",
         "",
-        "Git facts, read by script at %s:" % stamp,
-        "",
-    ]
-    if not repos:
-        lines.append("(no --repo given: no git state read)")
-    for repo in repos:
-        lines += _repo_facts(repo)
-    lines += [
-        "",
-        "## In flight",
-        "",
-        "unknown: salvaged after the session stopped; check running jobs before acting",
-        "",
-        "## NOT done / unproven",
-        "",
-        "everything below comes from the transcript and is unverified",
-        "",
-        "## Next steps",
-        "",
-        "1. Verify state, then continue from the last summary and prompts below.",
-        "",
-        "## Decisions / rules",
+        "## Last summary",
         "",
         info["summary"] or "none found",
         "",
-        "## How to resume",
+        "## Last human prompts",
         "",
-        "- Transcript: %s" % transcript,
-        "- Working directory: %s" % (info["cwd"] or "unknown"),
-        "",
-        "Last human prompts:",
     ]
-    lines += _numbered(prompts)
-    lines += ["", "Last assistant messages:"]
-    lines += _numbered(answers)
+    lines += _numbered(prompts) or ["none found"]
+    lines += ["", "## Last assistant messages", ""]
+    lines += _numbered(answers) or ["none found"]
+    if repos:
+        lines += ["", "## Git facts (read by script at %s)" % stamp, ""]
+        for repo in repos:
+            lines += _repo_facts(repo)
     return "\n".join(lines) + "\n"
 
 
-def cmd_salvage(opts, cfg, env):
+def _write_new(path, text):
+    """Create path; never overwrite (O_EXCL)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "x", encoding="utf-8", newline="") as handle:
+        handle.write(text)
+
+
+def _recover(opts, cfg, env, src_key, verb):
     project = opts["project"]
-    if "transcript" not in opts:
-        raise CliError("session-wrap: salvage requires --transcript")
-    transcript = os.path.abspath(os.path.expanduser(opts["transcript"]))
-    if not os.path.isfile(transcript):
-        raise CliError("session-wrap: transcript not found: %s" % transcript)
-    info, prompts, answers = _scan_transcript(transcript)
+    if src_key not in opts:
+        raise CliError("session-wrap: %s requires --%s" % (verb.lower(), src_key))
+    for flag in ("tag", "hook"):
+        if flag in opts:
+            raise CliError("session-wrap: the draft is unverified, so it is never tagged; review it, then use retag")
+    src = os.path.abspath(os.path.expanduser(opts[src_key]))
+    if not os.path.isfile(src):
+        raise CliError("session-wrap: export not found: %s" % src)
+    try:
+        fmt, info, prompts, answers = read_export(src)
+    except Unsupported as exc:
+        sys.stderr.write("UNSUPPORTED FORMAT: %s. Supported: Claude Code transcript .jsonl, VS Code "
+                         "'Chat: Export Chat...' .json. Nothing was written.\n" % exc)
+        return UNSUPPORTED
+    # redact whole messages first: a cut through a secret would leave a fragment no pattern matches
+    prompts = [redact(t, env)[:PROMPT_CUT] for t in prompts]
+    answers = [redact(t, env)[:ASSISTANT_CUT] for t in answers]
     now = datetime.datetime.now()
     mem = resolve_memory_dir(cfg, env)
-    out = opts.get("out")
-    if out is None:
-        out = _handoff_path(mem, project, now.strftime("%Y%m%d"))
-    out = os.path.abspath(os.path.expanduser(out))
     repos = [os.path.expanduser(r) for r in opts.get("repo", [])]
-    text = _salvage_text(project, now.strftime("%Y-%m-%d %H:%M"), info, transcript, repos, prompts, answers)
+    text = redact(_draft_text(project, now.strftime("%Y-%m-%d %H:%M"), fmt, os.path.basename(src), info,
+                              prompts, answers, repos), env)
+    out = opts.get("out")
     try:
-        if os.path.exists(out):
-            with open(out, "r", encoding="utf-8", newline="") as handle:
-                text += "\n---\n\n" + handle.read()
-        os.makedirs(os.path.dirname(out), exist_ok=True)
-        atomic_write(out, text)
+        if out is not None:
+            out = os.path.abspath(os.path.expanduser(out))
+            if os.path.exists(out):
+                raise CliError("session-wrap: %s exists; a draft never replaces a file" % out)
+            _write_new(out, text)
+        else:
+            base = os.path.join(mem, "project_%s_recovered_%s" % (project, now.strftime("%Y%m%d-%H%M%S")))
+            for n in range(1, 100):
+                out = base + ("" if n == 1 else "-%d" % n) + ".md"
+                try:
+                    _write_new(out, text)
+                    break
+                except FileExistsError:
+                    continue
+            else:
+                raise CliError("session-wrap: no free draft name at %s" % base)
+    except FileExistsError:
+        raise CliError("session-wrap: %s exists; a draft never replaces a file" % out)
     except OSError as exc:
         raise CliError("session-wrap: cannot write %s: %s" % (out, exc))
-    if "tag" in opts or "hook" in opts:
-        name = os.path.basename(out)
-        hook = opts.get("hook", "salvaged %s" % now.strftime("%Y-%m-%d"))
-        removed = retag_memory(mem, project, name, hook, opts.get("tag"))
-        print("RETAGGED %s -> %s (removed %d old line(s))" % (project, name, removed))
-    print("SALVAGED %s" % out)
+    print("%s %s" % (verb, out))
+    print("UNVERIFIED draft from %s; the current handoff and index were not changed. Review it before use." % fmt)
+    return 0
+
+
+def cmd_recover(opts, cfg, env):
+    return _recover(opts, cfg, env, "export", "RECOVERED")
+
+
+def cmd_salvage(opts, cfg, env):
+    return _recover(opts, cfg, env, "transcript", "SALVAGED")
+
+
+# --------------------------------------------------------------------------- #
+# startup check (was hooks/session-resume.sh) and verify
+# --------------------------------------------------------------------------- #
+HB_MARK = "## LIVE STATE (heartbeat)"
+LINK_RE = re.compile(r"\]\((<[^>]*>|[^)\s]*)\)")
+LABEL_RE = re.compile(r"READ FIRST FOR ([A-Za-z0-9_.-]*)")
+REQUIRED = ("## State (verified)", "## In flight", "## NOT done / unproven", "## Next steps",
+            "## Decisions / rules", "## How to resume")
+
+
+def _read(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+def _pointer_lines(mem):
+    text = _read(os.path.join(mem, "MEMORY.md")) or ""
+    return [l for l in text.splitlines() if "READ FIRST FOR" in l and "superseded" not in l.lower()]
+
+
+def _link_target(line):
+    match = LINK_RE.search(line)
+    if not match:
+        return None
+    target = match.group(1)
+    return target[1:-1] if target.startswith("<") else target
+
+
+def _resolve(mem, target):
+    return target if _is_abs(target) else os.path.join(mem, target)
+
+
+def _check_text(mem, env):
+    lines = _pointer_lines(mem)
+    hb = []
+    if os.path.isdir(mem):
+        for name in sorted(os.listdir(mem)):
+            if re.match(r"^project_.*_handoff_.*\.md$", name):
+                text = _read(os.path.join(mem, name)) or ""
+                if HB_MARK in text.splitlines():
+                    hb.append(name)
+    warn = ""
+    labels = collections.Counter(m.group(1) for m in (LABEL_RE.search(l) for l in lines) if m)
+    dups = sorted(k for k, v in labels.items() if v > 1)
+    if dups:
+        warn += "WARN two live handoff pointers (mark the older one superseded): %s \n" % " ".join(dups)
+    for line in lines:
+        target = _link_target(line)
+        if target and not os.path.isfile(_resolve(mem, target)):
+            warn += "WARN pointer to a missing file: %s\n" % target
+    cwd = env.get("CLAUDE_PROJECT_DIR") or env.get("PWD") or os.getcwd()
+    try:
+        common = _git_out(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+    except (RuntimeError, OSError):
+        common = ""
+    forced = ""
+    conf = _read(os.path.join(mem, "session-wrap.conf"))
+    for row in (conf or "").splitlines():
+        fields = [f.replace(" ", "") for f in row.split("|")] + ["", "", ""]
+        match, tag, rules, now = fields[:4]
+        if not match or match.startswith("#"):
+            continue
+        if match in "%s %s" % (cwd, common):
+            mine = [l[:200] for l in lines if ("READ FIRST FOR " + tag) in l]
+            forced = "%s\n\n%s\n\n%s" % ((_read(os.path.join(mem, rules)) or "").rstrip("\n"),
+                                         (_read(os.path.join(mem, now)) or "").rstrip("\n"), "\n".join(mine))
+            break
+    if not lines and not hb and not forced:
+        return ""
+    out = ""
+    if forced:
+        out += forced + "\n"
+    elif lines:
+        out += ("RESUME POINTERS (read the matching handoff BEFORE working on that project; memory dir %s/):\n%s\n"
+                % (mem, "\n".join(lines)))
+    if hb:
+        out += ("UNWRAPPED HEARTBEAT (a session ended without /session-wrap; read the LIVE STATE block in):%s\n"
+                % "".join(" " + h for h in hb))
+    return out + warn
+
+
+def cmd_check(args, env):
+    """Startup check (SessionStart hook or by hand): pointers, missing handoffs, duplicate links, unfinished work.
+    A startup hook must never fail a session: every error exits 0."""
+    try:
+        if len(args) > 1 or (args and args[0] not in ("--dir", "--json", "--copilot-json")):
+            sys.stderr.write("session-wrap: check takes one of --dir, --json, --copilot-json\n")
+            return 0
+        try:
+            _p, cfg, _f = load_config(env)
+        except BadConfig:
+            cfg = {}
+        mem = resolve_memory_dir(cfg, env)
+        if args == ["--dir"]:
+            print(mem)
+            return 0
+        text = _check_text(mem, env)
+        if not text:
+            return 0
+        if args:
+            clean = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text).replace("\r", "").rstrip("\n")
+            obj = ({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": clean}}
+                   if args[0] == "--json" else {"additionalContext": clean})
+            print(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+        else:
+            sys.stdout.write(text)
+    except Exception:
+        pass
+    return 0
+
+
+def _resume_prompt(text):
+    lines = text.splitlines()
+    try:
+        start = [l.strip() for l in lines].index("## RESUME PROMPT")
+    except ValueError:
+        return None
+    body, inside = [], False
+    for line in lines[start + 1:]:
+        if line.strip().startswith("```"):
+            if inside:
+                return "\n".join(body).strip() or None
+            inside = True
+        elif inside:
+            body.append(line)
+        elif line.startswith("## "):
+            return None
+    return None
+
+
+def cmd_verify(opts, cfg, env):
+    """After a save: exactly one current pointer, its link opens, every section is there, no unfinished heartbeat,
+    and a resume prompt; prints the prompt for the next chat."""
+    project = opts["project"]
+    label = (opts.get("tag") or project).strip().upper()
+    mem = resolve_memory_dir(cfg, env)
+    phrase = ("read first for %s (current)" % label).lower()
+    lines = [l for l in _pointer_lines(mem) if phrase in l.lower()]
+    problems, path, prompt = [], None, None
+    if len(lines) != 1:
+        problems.append("%d current index lines for %s in %s (want 1)" % (len(lines), label, os.path.join(mem, "MEMORY.md")))
+    else:
+        target = _link_target(lines[0])
+        path = _resolve(mem, target) if target else None
+        text = _read(path) if path and os.path.isfile(path) else None
+        if text is None:
+            problems.append("saved link does not open a file: %s" % target)
+        else:
+            have = {l.strip() for l in text.splitlines()}
+            problems += ["missing section %s" % h for h in REQUIRED if h not in have]
+            if HB_MARK in have:
+                problems.append("heartbeat block still present (unfinished work)")
+            prompt = _resume_prompt(text)
+            if prompt is None:
+                problems.append("no fenced block under ## RESUME PROMPT")
+            elif not any(l.strip().startswith("Previous chat:") for l in prompt.splitlines()):
+                problems.append("resume prompt has no 'Previous chat:' line (the new chat archives that one)")
+    if problems:
+        for p in problems:
+            print("FAIL %s" % p)
+        return 1
+    print("VERIFIED %s" % path)
+    print("RESUME PROMPT (start a new top-level chat and paste this):")
+    print(prompt)
     return 0
 
 
@@ -817,7 +1146,7 @@ POINTER_FILES = (".codex/AGENTS.md", ".gemini/GEMINI.md", ".config/opencode/AGEN
 POINTER_BEGIN = "<!-- session-wrap:begin -->"
 POINTER_END = "<!-- session-wrap:end -->"
 POINTER_BLOCK = (POINTER_BEGIN + "\nSession wrap (any model): at session end, at high context, or when asked to wrap up, save "
-                 "context or hand off, follow ~/.claude/skills/session-wrap/WRAP.md.\n" + POINTER_END + "\n")
+                 "context or hand off, follow ~/.agents/skills/session-wrap/WRAP.md.\n" + POINTER_END + "\n")
 POINTER_RE = re.compile(re.escape(POINTER_BEGIN) + r".*?" + re.escape(POINTER_END) + r"\n?", re.S)
 
 
@@ -874,14 +1203,18 @@ _OPTS = {
         ("--dry-run",),
     ),
     "salvage": (("--project", "--transcript", "--repo", "--out", "--tag", "--hook"), ()),
+    "recover": (("--project", "--export", "--repo", "--out", "--tag", "--hook"), ()),
+    "verify": (("--project", "--tag"), ()),
 }
-_MULTI = {"salvage": ("--repo",)}
+_MULTI = {"salvage": ("--repo",), "recover": ("--repo",)}
 
 
-def _dispatch(argv):
-    env = os.environ
+def _dispatch(argv, env):
     command = argv[0]
     rest = argv[1:]
+
+    if command == "check":
+        return cmd_check(rest, env)
 
     if command == "audit":
         return cmd_audit(rest, env)
@@ -917,6 +1250,10 @@ def _dispatch(argv):
         return cmd_retag(opts, cfg, env)
     if command == "salvage":
         return cmd_salvage(opts, cfg, env)
+    if command == "recover":
+        return cmd_recover(opts, cfg, env)
+    if command == "verify":
+        return cmd_verify(opts, cfg, env)
     return cmd_successor(opts, cfg, env)
 
 
@@ -924,8 +1261,25 @@ def main(argv):
     if not argv:
         sys.stderr.write("session-wrap: no command given\n")
         return 2
+    argv, env = list(argv), dict(os.environ)
+    if "--tool" in argv:  # global option, anywhere on the line
+        i = argv.index("--tool")
+        tool = argv[i + 1] if i + 1 < len(argv) else ""
+        if not TOOL_RE.match(tool):
+            sys.stderr.write("session-wrap: bad --tool\n")
+            return 2
+        env["SESSION_WRAP_TOOL"] = tool
+        del argv[i:i + 2]
+    if not argv:
+        sys.stderr.write("session-wrap: no command given\n")
+        return 2
+    for stream in (sys.stdout, sys.stderr):  # handoffs are UTF-8 (the tag has a star) even on a Windows console
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError):
+            pass
     try:
-        return _dispatch(list(argv))
+        return _dispatch(argv, env)
     except CliError as exc:
         sys.stderr.write(exc.message + "\n")
         return exc.code
