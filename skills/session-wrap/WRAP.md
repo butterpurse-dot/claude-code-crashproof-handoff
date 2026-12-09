@@ -1,21 +1,47 @@
 # Session Wrap (model-neutral procedure)
 
 Any agent (Claude, Codex, Gemini, opencode, DeepSeek, GLM, a free model) can follow this file. The deterministic steps
-are one script: `~/.local/bin/session_wrap.py <cmd>` (a shim of bin/shim.py that claude-parity-sync installs on every machine; call it in exactly this form, which the rule-18 guard allows; only if that file is missing, use python3 ~/.claude/skills/session-wrap/bin/session_wrap.py <cmd>) (called `SW` below; the folder is the
-same on every fleet machine). Content (handoff text, resume prompt) is written by the agent; paths, index tagging,
+are one script, called `SW` below: `python3 "<this skill's folder>/bin/session_wrap.py" --tool <tool> <cmd>` (Windows:
+`python` or `py -3`; Linux/macOS installs also get the shim `~/.local/bin/session_wrap.py`). `<tool>` is the tool you
+run in (`claude`, `copilot`, `codex`, ...): each tool keeps its own handoffs, so their saved histories never mix. Content (handoff text, resume prompt) is written by the agent; paths, index tagging,
 the successor on/off switch and the successor's permissions come from the script and the user's config.
 
 Use at session end, at high context (~70%+), or when asked to "save context", "prepare handoff", "wrap up", "save the
 session". §0 runs mid-session. §1 is universal; §2 routes by project (state tables are per-project: never write one
 project's tables for another).
 
-**Redact before ANY save** (heartbeat, handoff memory, `desk_rules.md`/`desk_now.md`, DB rows, resume prompt): strip API keys, tokens, passwords, private keys, wallet addresses, account balances, live position sizes, anything identifying live trading accounts. Write `<REDACTED — see vault>` or paraphrase ("live balance verified, not recorded here"). Naming WHERE the real value lives is fine; the value is not. Same pattern as the git-guardrail paraphrase rule in §2 — keep both.
+**Redact before ANY save** (heartbeat, handoff memory, `desk_rules.md`/`desk_now.md`, DB rows, resume prompt): strip API keys, tokens, passwords, private keys, wallet addresses, account balances, live position sizes, anything identifying live trading accounts. Write `<REDACTED — see vault>` or paraphrase ("live balance verified, not recorded here"). Naming WHERE the real value lives is fine; the value is not.
+
+## Modes (owner 2026-12-08)
+- **on-demand** (default): save the handoff (§0-§1, §3), run `SW verify --project <proj>`, show the user the resume
+  prompt it prints and tell them to start a new top-level chat with it. Nothing else: the wrap does not start or
+  archive chats, turn on remote control, change permissions, or write to an external service (§2 is skipped, §4-§5
+  do not run; `SW successor` answers `SUCCESSOR OFF: on-demand mode`). Handoffs keep each tool's own file references:
+  Claude Code file links (pass `--file <name>` to retag), Copilot full paths (pass `--file <full path>`).
+- **auto**: the user sets `"mode": "auto"` in the config. Then Triggers, §2 and §4-§5 below apply. A config written
+  before modes existed that sets `successor`, `auto_wrap` or `projects` counts as auto, so an upgrade changes nothing.
+
+## Resume in the new chat (owner 2026-12-08: the old session is archived after the new one starts from the handoff, and the new one is not a child)
+1. Check this chat is top-level: not a subagent, a forked branch, or a child session of the old chat (Claude desktop
+   / Remote Control: `get_session` shows no parent, or `detached`). If it is a child, stop and tell the user.
+2. Read the handoff, re-check its state (§1 rules: live reads only).
+3. Archive the chat named on the prompt's `Previous chat:` line, if the tool can (Claude desktop / claude.ai:
+   archive that session). Claude Code CLI-only sessions and Copilot have no archive action we could verify: tell
+   the user in one line to archive or close the old chat. Never archive the chat you are in.
+
+## Crash recovery (one selected export)
+`SW recover --project <proj> --export <file the user picked>` reads only that file (Claude Code transcript `.jsonl`
+or VS Code "Chat: Export Chat..." `.json`; anything else prints `UNSUPPORTED FORMAT` and writes nothing), removes
+private details by pattern (keys, tokens, passwords, emails, home paths, IP addresses, user and host name), and saves
+a new `project_<proj>_recovered_<time>.md` marked UNVERIFIED. It never changes the current handoff or the index.
+Review it with the user; copy only what you verified into the handoff, then retag.
 
 ## User config (successor on/off and permissions)
 
 `~/.config/session-wrap/config.json` (or `$SESSION_WRAP_CONFIG`). Every key is optional; per-project overrides win.
 ```json
 {
+  "mode": "auto",
   "successor": {"enabled": true, "harness": "claude-rc", "permission_mode": "bypassPermissions", "max_gen": 5},
   "projects": {"pma": {"successor": {"enabled": false}}}
 }
@@ -28,6 +54,7 @@ project's tables for another).
   (save the resume prompt only).
 - `max_gen`: chain cap (default 5). `memory_dir`: where handoffs live (default `~/.claude/projects/<home-slug>/memory`).
 - `auto_wrap`: `{enabled, pct, window_tokens, gate_cmd, project_cmd}` for the AUTO-WRAP hook (see Triggers; `project_cmd` names the project from `{cwd}`, else the git top-level folder name); per-project override as for `successor`.
+- `mode`: `on-demand` (default) or `auto` (see Modes).
 - Unknown keys are an error (a typo never silently leaves the successor on). Project keys match case-insensitively.
 - Check what applies: `SW config --project <proj>`.
 
@@ -42,20 +69,21 @@ A wrap never waits for the owner to ask. It runs on the first of these:
 **Budget stop** (gate exit 75): wrap fully (§1-§3, §5) but start no successor now: it would be blocked too.
 Write `SUCCESSOR DEFERRED: budget gate` under `## In flight`; the next session that starts resumes from the pointer.
 **A session that is already dead or will not wrap** (killed, SIGTERM for burn, crashed, no answer to "wrap now" within
-10 min): the lead that finds it runs `SW salvage --project <proj> --transcript <its .jsonl> --repo <its repo> --tag <LABEL>`
-(model-free: git facts, last summary, last prompts and answers, all labelled unverified), then reads the salvaged file,
-fixes what it can verify, and does §3-§4 for it (resume prompt, successor) and archives the dead session (§5). Never
-rebuild a handoff by hand from memory, and never leave the resume prompt in a loose file (12-05: an OLAM successor got
+10 min): the lead that finds it runs `SW salvage --project <proj> --transcript <its .jsonl> --repo <its repo>`
+(model-free: git facts, last summary, last prompts and answers, redacted, saved as a new UNVERIFIED draft that never
+replaces the current handoff), then reads the draft, copies what it can verify into the handoff, retags it, and does
+§3-§4 for it (resume prompt, successor) and archives the dead session (§5). Never
+rebuild a handoff by hand from memory, and never leave the resume prompt in a loose file (12-05: a successor got
 no prompt because it sat untracked in the repo and was never delivered).
 
 ## 0. Heartbeat checkpoint — MID-SESSION (handoff memory ONLY)
 After each completed sub-task, and BEFORE any long/risky step (big refactor, deploy, DB migration), refresh ONLY the project's current §1 handoff file (create it if none): a `## LIVE STATE (heartbeat)` block — what just finished, what is in flight, the next step. Replace the previous block, never append; target <15 lines written.
 - Do NOT re-tag `MEMORY.md`, touch any database, or emit the resume prompt — those stay end-of-session (§1 tag, §2, §3). At wrap, fold the block into verified state and delete it.
-- A crash at any point now costs at most one step of memory. `session-resume.sh` lists every handoff still holding the block as `UNWRAPPED HEARTBEAT` at next start, so an untagged first-heartbeat file is still found.
+- A crash at any point now costs at most one step of memory. The startup check (`SW check`) lists every handoff still holding the block as `UNWRAPPED HEARTBEAT` at next start, so an untagged first-heartbeat file is still found.
 
 ## 1. Handoff memory — ALWAYS (any project)
 Get the path: `SW paths --project <proj>` (JSON: `memory_dir`, `memory_index`, `handoff`). Write/update the `handoff` file: verified state (key SHAs, what landed, OPEN decisions, ordered next-work, mandates). Then tag it in the index: `SW retag --project <proj> --tag "<LABEL>" --file <handoff file name> --hook "<date time node: one-line state>"`. LABEL is the exact text the project's current line already uses after `READ FIRST FOR` (e.g. `TRADINGAGENTS`, `MEMORYBRAIN / INFINITE-FOUNDATION`); omit `--tag` only when it equals the project name. The command deletes every older `(current)` line with that label (superseded handoffs are not indexed, by index policy) and writes the new one in its place, so exactly one is current. `removed 0` on a project that already had a current line means the label is wrong: fix it and rerun.
-- The SessionStart hook `~/.claude/hooks/session-resume.sh` is PROJECT-AGNOSTIC: it injects EVERY line matching `READ FIRST FOR <ANY-PROJECT> (current)` at session start → tagging the line IS the resume guarantee for ANY project (no per-project hook needed). Keep it: it adds the "read the handoff BEFORE working" instruction and survives MEMORY.md growing past the 200-line load limit. (Briefly removed 2026-09-19 as a "duplicate", restored at user's request.) A harness without that hook reads `memory_index` itself at start.
+- The startup check `SW check` (SessionStart hook via `install.py --startup-check`) is PROJECT-AGNOSTIC: it injects EVERY line matching `READ FIRST FOR <ANY-PROJECT> (current)` at session start → tagging the line IS the resume guarantee for ANY project (no per-project hook needed). Keep it: it adds the "read the handoff BEFORE working" instruction and survives MEMORY.md growing past the 200-line load limit. (Briefly removed 2026-09-19 as a "duplicate", restored at user's request.) A harness without that hook reads `memory_index` itself at start.
 
 **Required sections (owner 2026-11-15: "detailed and written meticulously").** Every current handoff has these headings, filled from live reads, never from memory:
 1. `## State (verified)`: repo path(s), branch, HEAD SHA, what landed/deployed, each with the command or file that proved it.
@@ -66,26 +94,14 @@ Get the path: `SW paths --project <proj>` (JSON: `memory_dir`, `memory_index`, `
 6. `## How to resume`: exact paths, commands and files to read first.
 Include the date and time, the node, and ids (SHAs, story ids). Check with `SW audit` (runs `handoff-audit`: it lists every handoff on the machine that misses a section, lacks ids, or is older than the project's last session); fix every FAIL for your project before you end.
 
-**Rules carry forward.** Any new owner rule, standing guidance, working command or paid-for lesson goes into that project's always-loaded rules file the moment it is given, not only into a handoff. Trading desk: `desk_rules.md` in `memory_dir`, force-loaded by session-resume.sh. Keep it short; replace rather than append. Check at wrap: anything the owner had to repeat this session must now be in it. Also rewrite `desk_now.md` (current state and next steps, kept short: hook context is cut at about 10,000 characters).
+**Rules carry forward.** Any new owner rule, standing guidance, working command or paid-for lesson goes into that project's always-loaded rules file the moment it is given, not only into a handoff. Trading desk: `desk_rules.md` in `memory_dir`, force-loaded by the startup check (`session-wrap.conf`). Keep it short; replace rather than append. Check at wrap: anything the owner had to repeat this session must now be in it. Also rewrite `desk_now.md` (current state and next steps, kept short: hook context is cut at about 10,000 characters).
 
-## 2. Project state-store sync — ROUTE first
-Detect the project from cwd / the work this session. Then:
-
-### infinite-foundation → `if_foundation` (host-a host PG)
-`psql -h localhost -U <db-user> -d if_foundation` (password from `~/.pgpass`, never inline) (fallback `ssh host-b 'podman exec <db-container> psql -U <db-user> -d if_foundation'`).
-```sql
-INSERT INTO session_handoff (session_id, handoff_prompt, created_at) VALUES ('<sid>','<resume>',now());
-INSERT INTO decisions (title,rationale,applies_to,status,session,"timestamp",decided_at)
-  VALUES ('<d>','<why>','infinite-foundation','implemented','<sid>',now()::text,now());   -- one INSERT per row
-INSERT INTO code_map (module,path,lines,purpose,bounded_context) VALUES (...);  -- DELETE the path first if no unique constraint
-```
-GOTCHAS: `decisions."timestamp"` is text + NOT NULL (reserved word, quote it); `decisions.status` CHECK = `pending|implemented|superseded|deferred|rejected` ONLY; `session_tasks` table does NOT exist; multi-row VALUES is atomic so one bad row drops all → do per-row with `-v ON_ERROR_STOP=off`. **git-guardrail false-positive**: the block-dangerous-git PreToolUse hook greps the WHOLE Bash command — if your SQL text contains a literal git pattern (`reset --hard`, `git push`, `git clean`), the whole command is BLOCKED. Paraphrase such strings in handoff/decision text (e.g. "destructive git" not the literal).
-
-### PMA / polymarket-alpha → its own store (NOT if_foundation)
-`pma_tracking` on `pma_timescaledb:5433` (per memory `reference_fleet_databases` — VERIFY the schema before writing, that memo is old). Live infra — Kalshi balance is truth, never flip live without permission.
-
-### contentgenie / lofi / other → memory-only
-No known DB state store — the §1 handoff memory IS the record. Note this; don't write any other project's tables.
+## 2. Project state-store sync (automatic mode only: it writes to a database)
+In on-demand mode skip this section. In auto mode, detect the project from cwd and the work this session; if the
+project keeps its handoffs in a database too (example schema: `examples/state-store.sql`), write the resume prompt
+and new decisions there, one INSERT per row, credentials from the client's own password file, never inline. State
+tables are per project: never write one project's tables for another. A project with no store is memory-only: the
+§1 handoff is the record.
 
 ## 3. Write the RESUME PROMPT (the input for the successor session in §4)
 After saving, write a fenced resume prompt for the next session and save it to a file (e.g. next to the handoff as `<handoff>.resume.txt`); §4 hands that file to the successor. Also output it in chat as a record. The SessionStart hook already injects the handoff pointer, so this prompt adds only: reload-checks + the OPEN decision(s). Template:
@@ -94,11 +110,12 @@ Resume <project>. Read memory <handoff-file> first, then skill /<project-map-ski
 Verified state: <1-line: key SHA + what's live + the gated/blocked thing>.
 First: 1) /context — <any reload-check, e.g. measure newly-loaded plugin cost>; 2) <confirm-loaded check>.
 Then my decision on <OPEN FORK>: [PICK ONE] (a) <rec> (b) … (c) …
-Use /cove every turn, /dod before done.
+Verify before claiming anything is done.
+Previous chat: <tool> <session id, or its title if the tool shows no id>
 ```
-Keep it SHORT — pointers + decisions, not a state dump (state lives in the handoff memory + DB; don't duplicate → context pollution). Also paste this prompt into the handoff memory under a `## RESUME PROMPT` heading so it's queryable, not lost in chat.
+The `Previous chat:` line is required: `SW verify` fails without it. Keep it SHORT — pointers + decisions, not a state dump (state lives in the handoff memory + DB; don't duplicate → context pollution). Also paste this prompt into the handoff memory under a `## RESUME PROMPT` heading so it's queryable, not lost in chat.
 
-## 4. Successor session (owner 2026-11-15 16:06: "sessionwrap on getting triggered should open a no permissions remote enabled session. I don't want to type into a new session"; 2026-11-16: the user chooses the permissions and can turn this off)
+## 4. Successor session (automatic mode only; on-demand stops after §3 and `SW verify`) (owner 2026-11-15 16:06: "sessionwrap on getting triggered should open a no permissions remote enabled session. I don't want to type into a new session"; 2026-11-16: the user chooses the permissions and can turn this off)
 By default every wrap ends by starting the next session itself, already given the §3 prompt, in the permission mode from the user config. The owner never opens or types into it. Do it with tools, never by asking the owner.
 
 1. **Should a successor exist?**
@@ -107,7 +124,7 @@ By default every wrap ends by starting the next session itself, already given th
    - Chain guard: if this session is itself a successor (its first prompt says `SUCCESSOR GEN n`) and it changed nothing (no commit, deploy or file write besides the handoff), do not spawn. A chain that does no work stops.
    - The harness's own lineage limit also applies (Claude: `get_session` (no id) → `lineage.depth`/`limit`; if depth ≥ limit − 1, do not spawn; say so).
 2. **Ask the script:** `SW successor --project <proj> --prompt-file <resume file> --gen <n+1> --parent <this session id> --task "<first next step, plain words, <= 50 chars>"`.
-   The title it prints (owner 2026-11-21: "proper traceable naming easy to read and understand") reads e.g. `olam: host-a reboot proof (successor GEN 2, 11-21 00:50)`: project, what it works on, GEN, when. Use it unchanged.
+   The title it prints (owner 2026-11-21: "proper traceable naming easy to read and understand") reads e.g. `shop: host-a reboot proof (successor GEN 2, 11-21 00:50)`: project, what it works on, GEN, when. Use it unchanged.
    - `SUCCESSOR OFF: ...` (switched off in config, past `max_gen`, or harness `none`): do not spawn. Record the line in the handoff and stop.
    - harness `command`: the script starts it detached and prints `pid` and `log` (the same GEN is not started twice within an hour). Verify the log shows the agent started.
    - harness `claude-rc`: the script prints JSON (`permission_mode`, `title`, `tags`, `prompt`, `spawn_request`). Follow **Adapter: claude-rc** below with exactly those values.
@@ -169,6 +186,6 @@ Do not archive while the owner is mid-conversation in this thread, or when the s
 - **Reconciliation gate — run FIRST, mandatory.** Scan the whole conversation (not just memory) and list every decision, open item, owner correction and mandate from this session. For EACH, quote it + where it landed (handoff-memory line, rules-file line, or DB row) or mark `DROPPED: <one-line reason>`. "I think it's covered" is not allowed — point to the line or mark it dropped. Anything unaccounted → write it now (refresh §3 if an OPEN decision changed), then re-list.
 - §1: `SW retag` printed `RETAGGED` (with `removed 1` or more unless the project is new); `SW audit` has no FAIL for this project.
 - §2: for a DB project, `SELECT max(created_at) FROM session_handoff;` ≈ now + the row counts you wrote. For memory-only, say so.
-- §3: the resume prompt is emitted AND saved into the handoff memory.
+- §3: the resume prompt is emitted AND saved into the handoff memory; `SW verify --project <proj>` printed VERIFIED.
 - §4: successor id (or pid) + the configured permission mode + live proof (claude-rc: connected + ≥1 assistant event quoted from `get_session`/`list_events`), or the documented reason no successor was started (`SUCCESSOR OFF` line, owner-only items, chain guard, lineage cap, SUCCESSOR FAILED). The successor is top-level (detached), not a child of this thread.
 - §5: this thread archived as the last action, or the one-line reason it stays open.

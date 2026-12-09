@@ -1,4 +1,5 @@
 {
+  "mode": "auto",
   "successor": {
     "enabled": true,
     "harness": "claude-rc",

@@ -77,6 +77,10 @@ class TestConfig(Base):
     def test_defaults_when_no_config_file(self):
         self.assertFalse(os.path.exists(self.config_file))
         proc = self.run_cli("paths", "--project", "foo")
+        self.assertEqual(json.loads(proc.stdout)["memory_dir"],  # no ~/.claude: the tool-neutral dir
+                         os.path.join(self.home, ".session-wrap", "memory"))
+        os.makedirs(os.path.join(self.home, ".claude"))
+        proc = self.run_cli("paths", "--project", "foo")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         data = json.loads(proc.stdout)
         slug = re.sub(r"[^A-Za-z0-9]", "-", self.home)
@@ -87,6 +91,7 @@ class TestConfig(Base):
         proc = self.run_cli("config", "--project", "foo")
         data = json.loads(proc.stdout)
         self.assertFalse(data["config_found"])
+        self.assertEqual(data["mode"], "on-demand")
         self.assertEqual(
             data["successor"],
             {
@@ -157,7 +162,7 @@ class TestConfig(Base):
 class TestPaths(Base):
     def test_slug_home_styles(self):
         for home, slug in (("/home/x", "-home-x"), ("/Users/y", "-Users-y")):
-            proc = self.run_cli("paths", "--project", "foo", home=home)
+            proc = self.run_cli("--tool", "claude", "paths", "--project", "foo", home=home)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             data = json.loads(proc.stdout)
             self.assertEqual(
@@ -592,7 +597,7 @@ class PointerTests(Base):
         self.assertEqual(self.run_cli("pointers").returncode, 0)
         first = self._read(path)
         self.assertTrue(first.startswith("keep me\nno newline at end\n<!-- session-wrap:begin -->\n"), first)
-        self.assertIn("~/.claude/skills/session-wrap/WRAP.md", first)
+        self.assertIn("~/.agents/skills/session-wrap/WRAP.md", first)
         self.assertTrue(first.endswith("<!-- session-wrap:end -->\n"))
         proc = self.run_cli("pointers")
         self.assertIn("OK .codex/AGENTS.md", proc.stdout)
@@ -848,10 +853,10 @@ class TestAutoWrap(Base):
         self.assertNotIn("context at", msg)
 
     def test_p5_project_from_project_cmd(self):
-        self.config(project_out="olam", project_cmd=[sys.executable, self.gate, "classify", "{cwd}"])
+        self.config(project_out="shop", project_cmd=[sys.executable, self.gate, "classify", "{cwd}"])
         self.write_transcript(900)
         proc = self.hook(self.payload())
-        self.assertIn("for project olam:", proc.stdout)
+        self.assertIn("for project shop:", proc.stdout)
 
     def test_n1_silent_below_limit(self):
         self.config(); self.write_transcript(690)
@@ -909,32 +914,32 @@ class TestSalvage(Base):
         with open(self.out, encoding="utf-8") as handle:
             return handle.read()
 
-    def test_p3_writes_all_sections(self):
+    def test_p3_writes_draft(self):
         proc = self.salvage("--repo", self.repo)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("SALVAGED " + self.out, proc.stdout)
+        self.assertIn("UNVERIFIED", proc.stdout)
         text = self.read_out()
-        heads = ["## State (verified)", "## In flight", "## NOT done / unproven", "## Next steps",
-                 "## Decisions / rules", "## How to resume"]
-        self.assertEqual([text.index(h) for h in heads], sorted(text.index(h) for h in heads))
+        self.assertIn("RECOVERED DRAFT (UNVERIFIED", text)
         for want in ("SUMMARY-X", "last ask", "answer one", "branch: main", "session sid-9"):
             self.assertIn(want, text)
+        self.assertNotIn(self.transcript, text)  # file name only, never the full path
 
-    def test_p4_tag_retags_memory(self):
+    def test_p4_tag_refused_index_untouched(self):
         proc = self.salvage("--tag", "FOO")
-        self.assertIn("RETAGGED", proc.stdout)
-        self.assertEqual(self.read_memory().count("READ FIRST FOR FOO (current)"), 1)
+        self.assertEqual(proc.returncode, 2)
+        self.assertFalse(os.path.exists(os.path.join(self.mem, "MEMORY.md")))
+        self.assertFalse(os.path.exists(self.out))
 
     def test_n5_missing_transcript(self):
         self.transcript = os.path.join(self.tmp, "nope.jsonl")
         self.assertEqual(self.salvage().returncode, 2)
 
-    def test_e2_keeps_old_handoff(self):
+    def test_e2_never_replaces_existing_file(self):
         with open(self.out, "w", encoding="utf-8") as handle:
             handle.write("OLD-TEXT\n")
-        self.salvage()
-        text = self.read_out()
-        self.assertGreater(text.index("OLD-TEXT"), text.index("\n---\n"))
+        self.assertEqual(self.salvage().returncode, 2)
+        self.assertEqual(self.read_out(), "OLD-TEXT\n")
 
     def test_e3_non_git_repo(self):
         proc = self.salvage("--repo", self.tmp + "/nogit")
@@ -943,6 +948,6 @@ class TestSalvage(Base):
 
     def test_e4_tool_results_are_not_prompts(self):
         self.salvage()
-        prompts = self.read_out().split("Last human prompts:")[1].split("Last assistant messages:")[0]
+        prompts = self.read_out().split("## Last human prompts")[1].split("## Last assistant messages")[0]
         self.assertNotIn("TOOL-OUT", prompts)
         self.assertIn("first ask", prompts)
